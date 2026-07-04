@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+#
+# patch-past-commit — safely patch a fix into an earlier commit on a feature
+# branch using `git commit --fixup` + headless `git rebase --autosquash`.
+#
+# Design goals (for AI agents and humans alike):
+#   * Additive while working  — `fixup` only ever ADDS commits, never rewrites.
+#   * Headless                — never drops into an interactive editor (Vim).
+#   * Branch-guarded          — history is only ever rewritten on feature
+#                               branches, never on main/master/the default
+#                               branch, and never below the merge-base with it.
+#   * Recoverable             — a failed batch squash auto-aborts back to a
+#                               100% safe state; conflicts are then resolved
+#                               one isolated commit at a time.
+#
+set -euo pipefail
+
+# Distinct exit codes so callers (agents) can branch on the outcome.
+EX_USAGE=2        # bad invocation
+EX_GUARD=10       # refused by a safety guard (e.g. on main/master)
+EX_NOMATCH=11     # keyword matched zero commits
+EX_AMBIGUOUS=12   # keyword matched more than one commit
+EX_NOSTAGED=13    # no staged changes to turn into a fixup
+EX_ABORTED=3      # batch squash hit a conflict and was aborted — use `resolve`
+EX_CONFLICT=4     # `resolve` paused on a conflict — fix files, then re-run
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+die()  { echo "patch-past-commit: $*" >&2; exit 1; }
+info() { echo "  $*" >&2; }
+
+ensure_repo() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || die "not inside a git working tree"
+}
+
+current_branch() {
+  git rev-parse --abbrev-ref HEAD
+}
+
+# Resolve the repository's default branch name (main/master/...).
+default_branch() {
+  local ref
+  if ref="$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null)"; then
+    echo "${ref#refs/remotes/origin/}"
+    return 0
+  fi
+  local b
+  for b in main master; do
+    if git show-ref --verify --quiet "refs/remotes/origin/$b" \
+       || git show-ref --verify --quiet "refs/heads/$b"; then
+      echo "$b"; return 0
+    fi
+  done
+  echo ""   # unknown
+}
+
+# A ref that actually exists for the default branch, preferring the remote.
+default_ref() {
+  local db; db="$(default_branch)"
+  [ -n "$db" ] || { echo ""; return 0; }
+  if git show-ref --verify --quiet "refs/remotes/origin/$db"; then
+    echo "origin/$db"
+  elif git show-ref --verify --quiet "refs/heads/$db"; then
+    echo "$db"
+  else
+    echo ""
+  fi
+}
+
+# Name of the branch a rebase is replaying onto (empty if none / unknown).
+rebasing_branch() {
+  local f; f="$(git rev-parse --git-path rebase-merge 2>/dev/null)/head-name"
+  [ -f "$f" ] || { f="$(git rev-parse --git-path rebase-apply 2>/dev/null)/head-name"; }
+  [ -f "$f" ] || return 0
+  local ref; ref="$(cat "$f")"
+  echo "${ref#refs/heads/}"
+}
+
+# Refuse to rewrite history on a protected branch. During a rebase HEAD is
+# detached, so fall back to the branch the rebase is replaying onto.
+assert_feature_branch() {
+  local cur db; cur="$(current_branch)"; db="$(default_branch)"
+  if [ "$cur" = "HEAD" ]; then
+    cur="$(rebasing_branch)"
+    if [ -z "$cur" ]; then
+      echo "REFUSED: HEAD is detached — checkout a feature branch first." >&2
+      exit "$EX_GUARD"
+    fi
+  fi
+  case "$cur" in
+    main|master)
+      echo "REFUSED: on protected branch '$cur'. This skill only rewrites history on feature branches." >&2
+      echo "  Create/checkout a feature branch and try again." >&2
+      exit "$EX_GUARD" ;;
+  esac
+  if [ -n "$db" ] && [ "$cur" = "$db" ]; then
+    echo "REFUSED: on the default branch '$cur'. This skill only rewrites history on feature branches." >&2
+    exit "$EX_GUARD"
+  fi
+}
+
+# The point below which history is NEVER rewritten: the merge-base with the
+# default branch (so shared/base commits are always left untouched).
+squash_base() {
+  local ref; ref="$(default_ref)"
+  if [ -n "$ref" ] && git merge-base HEAD "$ref" >/dev/null 2>&1; then
+    git merge-base HEAD "$ref"
+    return 0
+  fi
+  echo ""   # could not determine
+}
+
+# Is a rebase currently in progress?
+rebase_in_progress() {
+  local d
+  d="$(git rev-parse --git-path rebase-merge 2>/dev/null)"
+  [ -d "$d" ] && return 0
+  d="$(git rev-parse --git-path rebase-apply 2>/dev/null)"
+  [ -d "$d" ] && return 0
+  return 1
+}
+
+list_conflicts() {
+  git diff --name-only --diff-filter=U
+}
+
+# Print original (non-fixup) commits in range, "<sha> <subject>" per line.
+log_targets() {
+  local base="$1"
+  git log --no-color --format='%H%x09%s' "${base}..HEAD" \
+    | grep -vE $'\t(fixup|squash|amend)! ' || true
+}
+
+# Resolve a keyword OR raw sha to a single target commit sha.
+# Prints the sha on success; exits with EX_NOMATCH / EX_AMBIGUOUS otherwise.
+resolve_target() {
+  local query="$1" base="$2"
+
+  # Raw commit-ish that resolves inside the rewriteable range?
+  if git rev-parse --verify --quiet "${query}^{commit}" >/dev/null 2>&1; then
+    local sha; sha="$(git rev-parse "${query}^{commit}")"
+    if [ -z "$base" ] || git merge-base --is-ancestor "$base" "$sha" 2>/dev/null; then
+      echo "$sha"; return 0
+    fi
+  fi
+
+  # Otherwise treat as a case-insensitive subject keyword.
+  local matches
+  matches="$(log_targets "$base" | grep -iF "$query" || true)"
+  local n; n="$(printf '%s' "$matches" | grep -c . || true)"
+  if [ "$n" -eq 0 ]; then
+    echo "No commit on this branch matches '$query'." >&2
+    exit "$EX_NOMATCH"
+  elif [ "$n" -gt 1 ]; then
+    echo "Keyword '$query' is ambiguous — matched $n commits:" >&2
+    printf '%s\n' "$matches" | sed 's/\t/  /' >&2
+    echo "  Re-run with a more specific keyword or a full SHA." >&2
+    exit "$EX_AMBIGUOUS"
+  fi
+  printf '%s\n' "$matches" | cut -f1
+}
+
+# git push with lease; sets upstream on first push.
+do_push() {
+  assert_feature_branch
+  local cur; cur="$(current_branch)"
+  if git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then
+    echo "Pushing with --force-with-lease ..." >&2
+    git push --force-with-lease
+  else
+    echo "No upstream set — pushing -u origin $cur ..." >&2
+    git push -u origin "$cur"
+  fi
+}
+
+# --------------------------------------------------------------------------
+# subcommands
+# --------------------------------------------------------------------------
+
+cmd_find() {
+  [ $# -ge 1 ] || die "usage: patch-past-commit find <keyword>"
+  ensure_repo
+  local base; base="$(squash_base)"
+  local sha; sha="$(resolve_target "$1" "$base")"   # exits on 0/many matches
+  git log -1 --format='%h %s' "$sha"
+}
+
+cmd_fixup() {
+  [ $# -ge 1 ] || die "usage: patch-past-commit fixup <keyword|sha>"
+  ensure_repo
+  if git diff --cached --quiet; then
+    echo "No staged changes. Stage the fix first (git add ...), then re-run." >&2
+    exit "$EX_NOSTAGED"
+  fi
+  local base; base="$(squash_base)"
+  local sha; sha="$(resolve_target "$1" "$base")"
+  echo "Creating fixup for $(git log -1 --format='%h %s' "$sha")" >&2
+  git commit --fixup="$sha"
+  echo "Created: $(git log -1 --format='%h %s' HEAD)" >&2
+}
+
+# Reword an earlier commit's MESSAGE (and optionally fold staged content into
+# it too) by creating an `amend!` commit, which `squash` then melts in headless.
+#
+# An `amend!` commit is just a regular commit whose subject is
+#   amend! <original subject>
+# and whose body is the replacement message (first line -> new subject). During
+# autosquash git reorders it onto the target and replays it as `fixup -C`, which
+# reuses the amend! message WITHOUT opening an editor — so the flow stays
+# headless. If changes are staged, they fold into the same target in one pass.
+#
+# Requires git >= 2.32 (autosquash recognition of amend!).
+cmd_reword() {
+  ensure_repo
+  [ $# -ge 1 ] || die "usage: patch-past-commit reword <keyword|sha> (-m <msg> [-m <more>] | -F <file> | --stdin)"
+  local query="$1"; shift
+
+  # Collect the replacement message into repeatable -m args (paragraphs).
+  local -a msg_args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m) [ $# -ge 2 ] || die "-m requires an argument"; msg_args+=(-m "$2"); shift 2 ;;
+      -F|--file)
+        [ $# -ge 2 ] || die "-F requires a file path"
+        [ -f "$2" ] || die "no such file: $2"
+        msg_args+=(-m "$(cat "$2")"); shift 2 ;;
+      --stdin) msg_args+=(-m "$(cat)"); shift ;;
+      *) die "reword: unexpected argument '$1'" ;;
+    esac
+  done
+  [ "${#msg_args[@]}" -ge 1 ] \
+    || die "reword needs a new message via -m, -F <file>, or --stdin"
+
+  local base; base="$(squash_base)"
+  local sha; sha="$(resolve_target "$query" "$base")"   # exits on 0/many matches
+  local orig; orig="$(git log -1 --format='%s' "$sha")"
+
+  # The amend! subject must match the target's subject (same matching rule the
+  # --fixup porcelain uses), so autosquash can pair them.
+  if git diff --cached --quiet; then
+    git commit --allow-empty -m "amend! $orig" "${msg_args[@]}"
+    echo "Created amend! (message-only) for $(git log -1 --format='%h' "$sha") $orig" >&2
+  else
+    git commit -m "amend! $orig" "${msg_args[@]}"
+    echo "Created amend! (message + staged changes) for $(git log -1 --format='%h' "$sha") $orig" >&2
+  fi
+  echo "Run 'patch-past-commit squash' (or 'preview' first) to fold it in." >&2
+}
+
+# Count pending fixup!/squash!/amend! commits in the rewriteable range.
+pending_fixups() {
+  local base="$1"
+  git log --format='%s' "${base}..HEAD" | grep -cE '^(fixup|squash|amend)! ' || true
+}
+
+# Print the autosquash rebase plan WITHOUT executing it. Implemented by feeding
+# a sequence-editor that prints the todo and exits non-zero, so git aborts
+# before touching any commit — a true dry run.
+cmd_preview() {
+  ensure_repo
+  assert_feature_branch
+  local base; base="$(squash_base)"
+  [ -n "$base" ] || die "could not determine a safe base (merge-base with the default branch). Aborting."
+  if [ "$(pending_fixups "$base")" -eq 0 ]; then
+    echo "Nothing to squash — no fixup!/squash!/amend! commits since ${base:0:9}." >&2
+    return 0
+  fi
+  echo "Autosquash plan from base ${base:0:9} (dry run — nothing is executed):" >&2
+  GIT_SEQUENCE_EDITOR='cat "$1"; exit 1' git rebase -i --autosquash --autostash "$base" 2>/dev/null || true
+  # The editor-fail aborts before starting, but be defensive about stray state.
+  if rebase_in_progress; then git rebase --abort >/dev/null 2>&1 || true; fi
+}
+
+cmd_squash() {
+  ensure_repo
+  local no_push=0
+  [ "${1:-}" = "--no-push" ] && { no_push=1; shift; }
+  assert_feature_branch
+  local base; base="$(squash_base)"
+  [ -n "$base" ] || die "could not determine a safe base (merge-base with the default branch). Aborting."
+  if [ "$(pending_fixups "$base")" -eq 0 ]; then
+    echo "Nothing to squash — no fixup!/squash!/amend! commits since ${base:0:9}." >&2
+    return 0
+  fi
+  echo "Batch autosquash from base ${base:0:9} (headless) ..." >&2
+  if GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash --autostash "$base"; then
+    echo "Autosquash clean. History rewritten." >&2
+    if [ "$no_push" -eq 1 ]; then
+      echo "Skipping push (--no-push). Review with 'git log', then: patch-past-commit push" >&2
+    else
+      do_push
+    fi
+  else
+    echo "Conflict during batch autosquash — aborting to a safe state ..." >&2
+    git rebase --abort || true
+    echo "ABORTED: branch restored, no history changed." >&2
+    echo "  Switch to one-by-one resolution: patch-past-commit resolve" >&2
+    exit "$EX_ABORTED"
+  fi
+}
+
+# Idempotent one-by-one resolver:
+#   * no rebase in progress -> start the autosquash, pausing on each conflict
+#   * rebase in progress     -> stage everything and continue to the next stop
+# On a conflict it leaves the working tree as-is (markers present), lists the
+# conflicted files, and exits EX_CONFLICT. Re-run after editing those files.
+cmd_resolve() {
+  ensure_repo
+  assert_feature_branch
+  # --no-push must survive across re-runs (resolve is called once per conflict),
+  # so record the intent in a sentinel under .git that we clear when we push.
+  local nopush_flag; nopush_flag="$(git rev-parse --git-path patch-past-commit.no-push)"
+  [ "${1:-}" = "--no-push" ] && { : > "$nopush_flag"; shift; }
+  local rc=0
+  if rebase_in_progress; then
+    local unresolved; unresolved="$(list_conflicts)"
+    if [ -n "$unresolved" ]; then
+      # Refuse to continue while conflict markers are still present — otherwise
+      # they would be silently committed into the rewritten history.
+      local still_marked
+      still_marked="$(printf '%s\n' "$unresolved" \
+        | while IFS= read -r f; do
+            [ -f "$f" ] && grep -q '^<<<<<<< ' -- "$f" && printf '%s\n' "$f"
+          done || true)"
+    fi
+    if [ -n "${still_marked:-}" ]; then
+      echo "CONFLICT: these files still contain <<<<<<< markers — edit them first, then re-run: patch-past-commit resolve" >&2
+      printf '%s\n' "$still_marked" | sed 's/^/  /' >&2
+      exit "$EX_CONFLICT"
+    fi
+    if [ -n "$unresolved" ]; then
+      git diff --name-only --diff-filter=U -z | xargs -0 git add --
+    fi
+    echo "Continuing rebase ..." >&2
+    GIT_SEQUENCE_EDITOR=true git -c core.editor=true rebase --continue && rc=0 || rc=$?
+  else
+    local base; base="$(squash_base)"
+    [ -n "$base" ] || die "could not determine a safe base. Aborting."
+    if [ "$(pending_fixups "$base")" -eq 0 ]; then
+      echo "Nothing to squash — no fixup!/squash!/amend! commits since ${base:0:9}." >&2
+      rm -f "$nopush_flag"
+      return 0
+    fi
+    echo "Starting one-by-one autosquash from base ${base:0:9} ..." >&2
+    GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash --autostash "$base" && rc=0 || rc=$?
+  fi
+
+  if [ "$rc" -eq 0 ] && ! rebase_in_progress; then
+    echo "Autosquash complete. History rewritten." >&2
+    if [ -f "$nopush_flag" ]; then
+      rm -f "$nopush_flag"
+      echo "Skipping push (--no-push). Review with 'git log', then: patch-past-commit push" >&2
+    else
+      do_push
+    fi
+    return 0
+  fi
+
+  # Still rebasing -> a conflict is waiting for the agent.
+  echo "CONFLICT: resolve the files below, then re-run: patch-past-commit resolve" >&2
+  local files; files="$(list_conflicts)"
+  if [ -n "$files" ]; then
+    echo "Conflicted files:" >&2
+    printf '%s\n' "$files" | sed 's/^/  /' >&2
+  else
+    echo "  (rebase paused without textual conflicts — inspect with: git status)" >&2
+  fi
+  exit "$EX_CONFLICT"
+}
+
+cmd_abort() {
+  ensure_repo
+  rm -f "$(git rev-parse --git-path patch-past-commit.no-push)"
+  if rebase_in_progress; then
+    git rebase --abort
+    echo "Rebase aborted — branch restored to its pre-squash state." >&2
+  else
+    echo "No rebase in progress." >&2
+  fi
+}
+
+cmd_push() { ensure_repo; do_push; }
+
+cmd_status() {
+  ensure_repo
+  local cur db base; cur="$(current_branch)"; db="$(default_branch)"; base="$(squash_base)"
+  echo "current branch : $cur"
+  echo "default branch : ${db:-<unknown>}"
+  echo "squash base    : ${base:-<unknown>}"
+  if rebase_in_progress; then
+    echo "rebase         : IN PROGRESS"
+    local c; c="$(list_conflicts)"
+    [ -n "$c" ] && { echo "conflicts      :"; printf '%s\n' "$c" | sed 's/^/  /'; }
+  else
+    echo "rebase         : none"
+  fi
+  if git diff --quiet && git diff --cached --quiet; then
+    echo "working tree   : clean"
+  else
+    echo "working tree   : dirty"
+  fi
+  case "$cur" in
+    main|master) echo "rewrite-safe   : NO (protected branch)";;
+    *) if [ -n "$db" ] && [ "$cur" = "$db" ]; then
+         echo "rewrite-safe   : NO (default branch)"
+       else
+         echo "rewrite-safe   : yes (feature branch)"
+       fi;;
+  esac
+  if [ -n "$base" ]; then
+    echo "pending fixups : $(pending_fixups "$base")"
+    local t; t="$(git log --format='%h %s' "${base}..HEAD" | grep -E '^[0-9a-f]+ (fixup|squash|amend)! ' || true)"
+    [ -n "$t" ] && printf '  %s\n' "$t" | sed 's/^/  /'
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+patch-past-commit — fix an earlier commit on a feature branch, cleanly.
+
+USAGE
+  patch-past-commit <command> [args]
+
+COMMANDS
+  find <keyword>            Show the commit on this branch matching <keyword>.
+  fixup <keyword|sha>       Commit STAGED changes as a `fixup!` for that commit.
+  reword <keyword|sha> ...  Replace that commit's MESSAGE via an `amend!` commit
+                            (-m <msg> | -F <file> | --stdin). Any STAGED changes
+                            fold into the same commit too. Squash applies it.
+  preview                   Print the autosquash plan WITHOUT executing (dry run).
+  squash [--no-push]        Headless batch autosquash of all fixup!/amend!s, then
+                            push (--force-with-lease). Auto-aborts on conflict.
+                            --no-push stops after the rewrite for review.
+  resolve [--no-push]       One-by-one autosquash that PAUSES on each conflict.
+                            Fix the listed files, then re-run `resolve`. Pushes
+                            automatically when done (unless --no-push).
+  abort                     Abort an in-progress rebase (back to a safe state).
+  push                      Push the current branch (--force-with-lease).
+  status                    Show branch, base, pending fixups, rebase state.
+
+GUARDRAILS
+  * Never rewrites history on main/master/the default branch.
+  * Never rewrites below the merge-base with the default branch.
+  * Never opens an interactive editor (headless GIT_SEQUENCE_EDITOR).
+
+EXIT CODES
+  3  batch squash aborted on conflict -> run `resolve`
+  4  `resolve` paused on a conflict   -> fix files, re-run `resolve`
+  10 refused (protected branch)   11 no keyword match   12 ambiguous keyword
+  13 no staged changes
+EOF
+}
+
+main() {
+  [ $# -ge 1 ] || { usage; exit "$EX_USAGE"; }
+  local cmd="$1"; shift
+  case "$cmd" in
+    find)     cmd_find "$@" ;;
+    fixup)    cmd_fixup "$@" ;;
+    reword)   cmd_reword "$@" ;;
+    preview)  cmd_preview "$@" ;;
+    squash)   cmd_squash "$@" ;;
+    resolve)  cmd_resolve "$@" ;;
+    abort)    cmd_abort "$@" ;;
+    push)     cmd_push "$@" ;;
+    status)   cmd_status "$@" ;;
+    -h|--help|help) usage ;;
+    *) echo "unknown command: $cmd" >&2; usage; exit "$EX_USAGE" ;;
+  esac
+}
+
+main "$@"
