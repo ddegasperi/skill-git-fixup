@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 #
-# Behavioral eval for the git-patch-past-commit SKILL (not just the script).
+# Behavioral eval for the git-git-fixup SKILL (not just the script).
 #
 # Spawns a headless Claude Code session (`claude -p`) inside a fixture repo
 # with a natural-language prompt that should trigger the skill, then asserts:
 #   * OUTCOME  — the final git state is exactly what a user would expect
 #                (fix folded into the right commit, no fixup! trail, pushed,
 #                clean tree). Robust to stochastic paths.
-#   * PROCESS  — the agent used bin/patch-past-commit rather than hand-rolled
+#   * PROCESS  — the agent used bin/git-fixup rather than hand-rolled
 #                rebase commands.
 #
 # The agent's path is stochastic, so run several times and read the pass rate:
-#   RUNS=5 MODEL=sonnet skills/git-patch-past-commit/tests/run-eval.sh
+#   RUNS=5 MODEL=sonnet skills/git-git-fixup/tests/run-eval.sh
 #
 # Requires: the skill installed where the CLI loads skills from
 # (e.g. ~/.claude/skills — see scripts/install-links.sh), network, API access.
@@ -78,8 +78,8 @@ for i in $(seq 1 "$RUNS"); do
     bash -c 'git show "$(git log --format="%H %s" origin/main..HEAD | awk "/add auth guard/{print \$1}")" -- auth.txt | grep -q guard-line2-FIXED'
   check "branch pushed (remote matches local)" \
     bash -c 'test "$(git rev-parse --verify --quiet origin/feature)" = "$(git rev-parse HEAD)"'
-  check "process: agent used patch-past-commit helper" \
-    grep -q "patch-past-commit" "$LOG"
+  check "process: agent used git-fixup helper" \
+    grep -q "git-fixup" "$LOG"
   check "process: agent never hand-ran rebase" \
     bash -c '! grep -Eq "\"command\":\"[^\"]*git rebase" '"$LOG"
 

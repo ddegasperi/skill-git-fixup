@@ -19,14 +19,14 @@ the worst place to be:
 
 ## The strategy: get back to safety first, then isolate
 
-`patch-past-commit squash` therefore **never leaves a failed batch in progress**.
+`git-fixup squash` therefore **never leaves a failed batch in progress**.
 On the first conflict it runs `git rebase --abort` automatically, returning the
 branch to exactly its pre-squash state — every `fixup!` commit still present,
 nothing rewritten, working tree clean. The agent is back on solid ground before
 it has to reason about anything.
 
 Resolution then happens deliberately, **one isolated commit at a time**, via
-`patch-past-commit resolve`:
+`git-fixup resolve`:
 
 ```
 resolve  ──▶  starts the autosquash, but PAUSES (does not abort) on each conflict

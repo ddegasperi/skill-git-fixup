@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# patch-past-commit — safely patch a fix into an earlier commit on a feature
+# git-fixup — safely patch a fix into an earlier commit on a feature
 # branch using `git commit --fixup` + headless `git rebase --autosquash`.
 #
 # Design goals (for AI agents and humans alike):
@@ -28,7 +28,7 @@ EX_CONFLICT=4     # `resolve` paused on a conflict — fix files, then re-run
 # helpers
 # --------------------------------------------------------------------------
 
-die()  { echo "patch-past-commit: $*" >&2; exit 1; }
+die()  { echo "git-fixup: $*" >&2; exit 1; }
 info() { echo "  $*" >&2; }
 
 ensure_repo() {
@@ -181,7 +181,7 @@ do_push() {
 # --------------------------------------------------------------------------
 
 cmd_find() {
-  [ $# -ge 1 ] || die "usage: patch-past-commit find <keyword>"
+  [ $# -ge 1 ] || die "usage: git-fixup find <keyword>"
   ensure_repo
   local base; base="$(squash_base)"
   local sha; sha="$(resolve_target "$1" "$base")"   # exits on 0/many matches
@@ -189,7 +189,7 @@ cmd_find() {
 }
 
 cmd_fixup() {
-  [ $# -ge 1 ] || die "usage: patch-past-commit fixup <keyword|sha>"
+  [ $# -ge 1 ] || die "usage: git-fixup fixup <keyword|sha>"
   ensure_repo
   if git diff --cached --quiet; then
     echo "No staged changes. Stage the fix first (git add ...), then re-run." >&2
@@ -215,7 +215,7 @@ cmd_fixup() {
 # Requires git >= 2.32 (autosquash recognition of amend!).
 cmd_reword() {
   ensure_repo
-  [ $# -ge 1 ] || die "usage: patch-past-commit reword <keyword|sha> (-m <msg> [-m <more>] | -F <file> | --stdin)"
+  [ $# -ge 1 ] || die "usage: git-fixup reword <keyword|sha> (-m <msg> [-m <more>] | -F <file> | --stdin)"
   local query="$1"; shift
 
   # Collect the replacement message into repeatable -m args (paragraphs).
@@ -247,7 +247,7 @@ cmd_reword() {
     git commit -m "amend! $orig" "${msg_args[@]}"
     echo "Created amend! (message + staged changes) for $(git log -1 --format='%h' "$sha") $orig" >&2
   fi
-  echo "Run 'patch-past-commit squash' (or 'preview' first) to fold it in." >&2
+  echo "Run 'git-fixup squash' (or 'preview' first) to fold it in." >&2
 }
 
 # Count pending fixup!/squash!/amend! commits in the rewriteable range.
@@ -289,7 +289,7 @@ cmd_squash() {
   if GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash --autostash "$base"; then
     echo "Autosquash clean. History rewritten." >&2
     if [ "$no_push" -eq 1 ]; then
-      echo "Skipping push (--no-push). Review with 'git log', then: patch-past-commit push" >&2
+      echo "Skipping push (--no-push). Review with 'git log', then: git-fixup push" >&2
     else
       do_push
     fi
@@ -297,7 +297,7 @@ cmd_squash() {
     echo "Conflict during batch autosquash — aborting to a safe state ..." >&2
     git rebase --abort || true
     echo "ABORTED: branch restored, no history changed." >&2
-    echo "  Switch to one-by-one resolution: patch-past-commit resolve" >&2
+    echo "  Switch to one-by-one resolution: git-fixup resolve" >&2
     exit "$EX_ABORTED"
   fi
 }
@@ -312,7 +312,7 @@ cmd_resolve() {
   assert_feature_branch
   # --no-push must survive across re-runs (resolve is called once per conflict),
   # so record the intent in a sentinel under .git that we clear when we push.
-  local nopush_flag; nopush_flag="$(git rev-parse --git-path patch-past-commit.no-push)"
+  local nopush_flag; nopush_flag="$(git rev-parse --git-path git-fixup.no-push)"
   [ "${1:-}" = "--no-push" ] && { : > "$nopush_flag"; shift; }
   local rc=0
   if rebase_in_progress; then
@@ -327,7 +327,7 @@ cmd_resolve() {
           done || true)"
     fi
     if [ -n "${still_marked:-}" ]; then
-      echo "CONFLICT: these files still contain <<<<<<< markers — edit them first, then re-run: patch-past-commit resolve" >&2
+      echo "CONFLICT: these files still contain <<<<<<< markers — edit them first, then re-run: git-fixup resolve" >&2
       printf '%s\n' "$still_marked" | sed 's/^/  /' >&2
       exit "$EX_CONFLICT"
     fi
@@ -352,7 +352,7 @@ cmd_resolve() {
     echo "Autosquash complete. History rewritten." >&2
     if [ -f "$nopush_flag" ]; then
       rm -f "$nopush_flag"
-      echo "Skipping push (--no-push). Review with 'git log', then: patch-past-commit push" >&2
+      echo "Skipping push (--no-push). Review with 'git log', then: git-fixup push" >&2
     else
       do_push
     fi
@@ -360,7 +360,7 @@ cmd_resolve() {
   fi
 
   # Still rebasing -> a conflict is waiting for the agent.
-  echo "CONFLICT: resolve the files below, then re-run: patch-past-commit resolve" >&2
+  echo "CONFLICT: resolve the files below, then re-run: git-fixup resolve" >&2
   local files; files="$(list_conflicts)"
   if [ -n "$files" ]; then
     echo "Conflicted files:" >&2
@@ -373,7 +373,7 @@ cmd_resolve() {
 
 cmd_abort() {
   ensure_repo
-  rm -f "$(git rev-parse --git-path patch-past-commit.no-push)"
+  rm -f "$(git rev-parse --git-path git-fixup.no-push)"
   if rebase_in_progress; then
     git rebase --abort
     echo "Rebase aborted — branch restored to its pre-squash state." >&2
@@ -419,10 +419,10 @@ cmd_status() {
 
 usage() {
   cat <<'EOF'
-patch-past-commit — fix an earlier commit on a feature branch, cleanly.
+git-fixup — fix an earlier commit on a feature branch, cleanly.
 
 USAGE
-  patch-past-commit <command> [args]
+  git-fixup <command> [args]
 
 COMMANDS
   find <keyword>            Show the commit on this branch matching <keyword>.
