@@ -413,8 +413,9 @@ cmd_status() {
   if [ -n "$base" ]; then
     echo "pending fixups : $(pending_fixups "$base")"
     local t; t="$(git log --format='%h %s' "${base}..HEAD" | grep -E '^[0-9a-f]+ (fixup|squash|amend)! ' || true)"
-    [ -n "$t" ] && printf '  %s\n' "$t" | sed 's/^/  /'
+    if [ -n "$t" ]; then printf '  %s\n' "$t" | sed 's/^/  /'; fi
   fi
+  return 0
 }
 
 usage() {
